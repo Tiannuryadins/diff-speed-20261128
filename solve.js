@@ -29,6 +29,23 @@
 //     hunk, and a line with no trailing newline is written with one and
 //     followed by a "%" line.
 //
+// v2 (UNVERIFIED — drafted 28 Nov ~23:10 WIB, NOT yet benchmarked, fuzzed,
+// or checked; an execution-risk flag on the workspace blocks running anything
+// until the user approves in plain words): two overhead-only changes, the
+// search, tie-break, snapshot layout and patch rule untouched:
+//   - The snake's line comparison is inlined: no lineEq call per step, and
+//     the line arrays plus the bare-line markers are hoisted to locals in
+//     myers() and run(). Same comparison, same order, same result.
+//   - The patch writer pushes the op, the line and the newline as three
+//     separate parts instead of building one template string per line, so
+//     the single final join() does the only copy. Byte-identical output:
+//     [op, line, "\n"] joins to op+line+"\n", [op, line, "\n%\n"] to the
+//     bare-line form.
+// What v2 does NOT change (already tested by v1's bench4/prof2/cnt work):
+// the ping-pong + bulk-copy snapshot store (it beat direct writes), no
+// interning (a Map lookup per line costs more than the string compares it
+// would save), and the exact forward/backtrack rule.
+//
 // Nothing is cached from one case to the next: the module-level arrays below
 // are scratch only, fully rewritten for every depth of every case before
 // any read. The work per case is deterministic, so two runs agree byte for
@@ -73,12 +90,6 @@ function splitLines(text) {
   return { parts, n, bare };
 }
 
-// Two lines are equal only when they are the same code units, their newline
-// (or its absence) included.
-function lineEq(A, ax, B, bx) {
-  return A.parts[ax] === B.parts[bx] && (ax === A.bare) === (bx === B.bare);
-}
-
 // ---------------------------------------------------------------- Myers
 
 // The greedy search over the middle slices A[aLo..aHi) into B[bLo..bHi).
@@ -87,11 +98,14 @@ function myers(A, aLo, aHi, B, bLo, bHi) {
   const n = aHi - aLo;
   const m = bHi - bLo;
   const kend = n - m;
+  // Hoisted for the snakes: the line arrays and bare markers, so no property
+  // load and no helper call happens per compared line.
+  const ap = A.parts, bp = B.parts, ab = A.bare, bb = B.bare;
   ensureRows(2 * (n + m) + 1);
   // Depth 0: the snake from (0, 0).
   let x = 0;
   let y = 0;
-  while (x < n && y < m && lineEq(A, aLo + x, B, bLo + y)) { x++; y++; }
+  while (x < n && y < m && ap[aLo + x] === bp[bLo + y] && (aLo + x === ab) === (bLo + y === bb)) { x++; y++; }
   prev[0] = x;
   vs[0] = x;
   if (x === n && y === m) return { D: 0, vs };
@@ -103,7 +117,7 @@ function myers(A, aLo, aHi, B, bLo, bHi) {
       if (vIns !== POISON && vIns + d <= m) {
         let xx = vIns;
         let yy = xx + d;
-        while (xx < n && yy < m && lineEq(A, aLo + xx, B, bLo + yy)) { xx++; yy++; }
+        while (xx < n && yy < m && ap[aLo + xx] === bp[bLo + yy] && (aLo + xx === ab) === (bLo + yy === bb)) { xx++; yy++; }
         cur[0] = xx;
         if (-d === kend && xx === n) done = true;
       } else cur[0] = POISON;
@@ -120,7 +134,7 @@ function myers(A, aLo, aHi, B, bLo, bHi) {
       else if (canIns) xx = vIns;
       else { cur[j] = POISON; continue; }
       let yy = xx - k;
-      while (xx < n && yy < m && lineEq(A, aLo + xx, B, bLo + yy)) { xx++; yy++; }
+      while (xx < n && yy < m && ap[aLo + xx] === bp[bLo + yy] && (aLo + xx === ab) === (bLo + yy === bb)) { xx++; yy++; }
       cur[j] = xx;
       if (k === kend && xx === n) { done = true; break; }
     }
@@ -130,7 +144,7 @@ function myers(A, aLo, aHi, B, bLo, bHi) {
       if (vDel !== POISON && vDel < n) {
         let xx = vDel + 1;
         let yy = xx - d;
-        while (xx < n && yy < m && lineEq(A, aLo + xx, B, bLo + yy)) { xx++; yy++; }
+        while (xx < n && yy < m && ap[aLo + xx] === bp[bLo + yy] && (aLo + xx === ab) === (bLo + yy === bb)) { xx++; yy++; }
         cur[2 * d] = xx;
         if (d === kend && xx === n) done = true;
       } else cur[2 * d] = POISON;
@@ -194,13 +208,9 @@ const DEL = 1;
 const INS = 2;
 const CONTEXT = 3;
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, T, idx) {
-  const s = T.parts[idx];
-  return idx === T.bare ? `${op}${s}\n%\n` : `${op}${s}\n`;
-}
-
 function patchFromRuns(A, B, runs, prefix, suffix) {
+  // Hoisted for the line writers below: no property load per written line.
+  const ap = A.parts, bp = B.parts, ab = A.bare, bb = B.bare;
   const full = [];
   if (prefix > 0) full.push([KEEP, prefix]);
   for (const r of runs) full.push(r);
@@ -254,12 +264,14 @@ function patchFromRuns(A, B, runs, prefix, suffix) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', A, at));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', A, c.o + i));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', B, c.p + i));
+      // A written line is its op, the line, a newline, and "%" on a line of
+      // its own when the line had none — pushed as parts, joined once below.
+      for (; at < c.o; at++) out.push('=', ap[at], at === ab ? '\n%\n' : '\n');
+      for (let i = 0; i < c.dels; i++) out.push('-', ap[c.o + i], c.o + i === ab ? '\n%\n' : '\n');
+      for (let i = 0; i < c.ins; i++) out.push('+', bp[c.p + i], c.p + i === bb ? '\n%\n' : '\n');
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', A, at));
+    for (; at < oldEnd; at++) out.push('=', ap[at], at === ab ? '\n%\n' : '\n');
   }
   return out.join('');
 }
@@ -273,11 +285,12 @@ export function run(input) {
   }
   const A = splitLines(input.old);
   const B = splitLines(input.new);
+  const ap = A.parts, bp = B.parts, ab = A.bare, bb = B.bare;
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
-  while (prefix < A.n && prefix < B.n && lineEq(A, prefix, B, prefix)) prefix++;
+  while (prefix < A.n && prefix < B.n && ap[prefix] === bp[prefix] && (prefix === ab) === (prefix === bb)) prefix++;
   let suffix = 0;
-  while (suffix < A.n - prefix && suffix < B.n - prefix && lineEq(A, A.n - 1 - suffix, B, B.n - 1 - suffix)) suffix++;
+  while (suffix < A.n - prefix && suffix < B.n - prefix && ap[A.n - 1 - suffix] === bp[B.n - 1 - suffix] && (A.n - 1 - suffix === ab) === (B.n - 1 - suffix === bb)) suffix++;
   const { D, vs: snap } = myers(A, prefix, A.n - suffix, B, prefix, B.n - suffix);
   const runs = backtrack(A.n - suffix - prefix, B.n - suffix - prefix, D, snap);
   return patchFromRuns(A, B, runs, prefix, suffix);
